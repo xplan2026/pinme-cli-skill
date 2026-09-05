@@ -1,0 +1,119 @@
+# =============================================================================
+# PinMe Static Deploy — GitHub Actions 示例 workflow
+#
+# 功能：在 push 到 main（或手动触发）时，构建前端并将静态产物发布到 PinMe IPFS。
+#
+# 用法（其它项目复用）：
+#   1. 将本文件复制到目标仓库 .github/workflows/deploy.yml
+#   2. 在仓库 Settings → Secrets and variables → Actions 新增 secret：
+#       名称：PINME_APPKEY
+#       值  ：<钱包地址>-<JWT>   （等价于 .env 的 Pinme_Account_AppKey）
+#   3. 按需调整 inputs.build_dir 与构建命令（npm run build / pnpm build / 等）
+#   4. 若只需公网 URL（免费）：勿设 BIND_DOMAIN；仅当要绑定域名（扣费）才设置
+#
+# 安全说明：
+#   - AppKey 仅从 secrets 注入环境变量，绝不写入仓库文件。
+#   - 绑定域名（BIND_DOMAIN 非空）会消耗账户余额，请谨慎；纯发布不扣费。
+#
+# 触发时机：推送到 main 或 master，或手动 workflow_dispatch。
+# 参考官方文档：
+#   https://pinme.eth.limo/#/docs?id=github-actions-deployment
+#   https://pinme.eth.limo/#/docs?id=advanced-usage
+# =============================================================================
+
+name: Deploy Static Site to PinMe
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      build_dir:
+        description: "前端构建输出目录（相对仓库根）"
+        required: false
+        default: "dist"
+      bind_domain:
+        description: "要绑定的域名（可空；非空会扣费）。无点=PInMe子域名，有点=DNS域名"
+        required: false
+        default: ""
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install pinme CLI
+        run: npm install -g pinme
+
+      # ---- 凭据：从 GitHub Secrets 注入 AppKey（切勿写入仓库文件）----
+      - name: Authenticate with AppKey
+        env:
+          PINME_APPKEY: ${{ secrets.PINME_APPKEY }}
+        run: |
+          if [[ -z "$PINME_APPKEY" ]]; then
+            echo "::error::Missing secret PINME_APPKEY. Add it in Settings→Secrets→Actions." >&2
+            exit 1
+          fi
+          echo "$PINME_APPKEY" | pinme set-appkey
+
+      - name: Show account status
+        run: |
+          pinme show-appkey
+          pinme wallet
+
+      # ---- 安装并构建前端 ----
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      # ---- 解析构建目录 ----
+      - name: Resolve build dir
+        id: bdir
+        run: |
+          BDIR="${{ github.event.inputs.build_dir || 'dist' }}"
+          # 自动探测常见目录（若输入为空且 dist 不存在）
+          if [[ ! -d "$BDIR" ]]; then
+            for cand in dist build public out; do
+              if [[ -f "$cand/index.html" ]]; then BDIR="$cand"; break; fi
+            done
+          fi
+          echo "BDIR=$BDIR" >> "$GITHUB_OUTPUT"
+          echo "build dir = $BDIR"
+
+      # ---- 发布（可选绑定域名，绑定才扣费）----
+      - name: Upload to PinMe
+        id: upload
+        working-directory: ${{ github.workspace }}
+        run: |
+          BDIR="${{ steps.bdir.outputs.BDIR }}"
+          if [[ ! -d "$BDIR" || ! -f "$BDIR/index.html" ]]; then
+            echo "::error::Build dir '$BDIR' missing or has no index.html" >&2
+            exit 1
+          fi
+          BIND="${{ github.event.inputs.bind_domain }}"
+          if [[ -n "$BIND" ]]; then
+            echo "Binding domain: $BIND (note: may incur a fee)"
+            pinme upload "$BDIR" --domain "$BIND"
+          else
+            pinme upload "$BDIR"
+          fi
+
+      - name: Output deployment URL
+        run: |
+          echo "🎉 部署完成。可在上方 pinme upload 输出中查看公网 URL（形如 https://<hash>.pinit.eth.limo）。"
